@@ -1,0 +1,19 @@
+{
+  "experiment_id": "demo-experiment",
+  "algorithm_id": "smed",
+  "inputs": [
+    {
+      "device_id": "gyroscope",
+      "sensor": "gyroscope",
+      "sample_rate_hz": 10,
+      "channels": {
+        "x": {"unit": "rad/s"},
+        "y": {"unit": "rad/s"},
+        "z": {"unit": "rad/s"}
+      }
+    }
+  ],
+  "udp_port": 0,
+  "callback_url": null,
+  "callback_format": "raw"
+}

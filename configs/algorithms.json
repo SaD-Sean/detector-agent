@@ -1,0 +1,9 @@
+[
+  {
+    "id": "smed",
+    "version": "1",
+    "factory": "detector_adapters.monitor:Detector",
+    "description": "调用独立 monitor 的 SMED 检测链路；实时回传告警和指标，不生成最终试验报告",
+    "input_requirements": {"mode": "online_causal", "supports_null": true}
+  }
+]

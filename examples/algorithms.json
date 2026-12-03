@@ -1,0 +1,12 @@
+[
+  {
+    "id": "smed",
+    "version": "1",
+    "factory": "detector_adapters.monitor:Detector",
+    "description": "仅调用 monitor；检测、告警和运行指标由 monitor 生成，不导出最终试验报告",
+    "input_requirements": {
+      "mode": "online_causal",
+      "supports_null": true
+    }
+  }
+]

@@ -1,0 +1,31 @@
+{
+  "protocol_version": "1.0",
+  "experiment_id": "demo-experiment",
+  "task_id": "00000000000000000000000000000001",
+  "algorithm_id": "smed",
+  "algorithm_version": "1",
+  "result": {
+    "type": "alert",
+    "kind": "opened",
+    "channel": "gyroscope.x",
+    "start": "2026-01-01T00:00:03+00:00",
+    "end": null,
+    "algorithm": "smed",
+    "algorithm_version": "1",
+    "config_version": "example-only",
+    "reason": null,
+    "execution_id": "00000000000000000000000000000002",
+    "source": {
+      "source": "detector-agent",
+      "task_id": "00000000000000000000000000000001",
+      "agent_batch_seq": 30,
+      "sensor": "gyroscope",
+      "device_id": "gyroscope",
+      "session_id": "example-session",
+      "seq": 30,
+      "t_s": 1767225603.0,
+      "unit": "rad/s",
+      "received_at": "2026-01-01T00:00:03.010000+00:00"
+    }
+  }
+}

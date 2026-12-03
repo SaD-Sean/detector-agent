@@ -1,0 +1,31 @@
+{
+  "protocol_version": "1.0",
+  "experiment_id": "demo-experiment",
+  "task_id": "00000000000000000000000000000001",
+  "algorithm_id": "smed",
+  "algorithm_version": "1",
+  "result": {
+    "type": "metrics",
+    "recorded_at": "2026-01-01T00:00:04+00:00",
+    "final": false,
+    "execution_id": "00000000000000000000000000000002",
+    "config_version": "example-only",
+    "configured_channels": 3,
+    "configured_devices": 1,
+    "closed_alerts": 0,
+    "measurement_scope": "monitor_task_process_excluding_agent_transport",
+    "processed_channel_points": 120,
+    "scored_channel_points": 78,
+    "elapsed_seconds": 4.0,
+    "cpu_time_seconds": 0.04,
+    "cpu_percent": 1.0,
+    "cpu_percent_mean": 1.0,
+    "cpu_percent_normalization": "100_percent_per_fully_busy_core",
+    "peak_rss_mib": 20.0,
+    "channel_points_per_second": 30.0,
+    "scored_points_per_second": 19.5,
+    "latency_window_max_samples": 2048,
+    "batch_inference_ms": {"count": 40, "mean": 0.15, "p95": 0.22},
+    "point_processing_ms": {"count": 120, "mean": 0.05, "p95": 0.08}
+  }
+}
