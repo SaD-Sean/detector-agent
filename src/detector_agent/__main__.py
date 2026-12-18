@@ -1,43 +1,177 @@
-"""Start a standalone detector server: python -m detector_agent --help."""
-
-from argparse import ArgumentParser
-import os
+"""One WebSocket per Monitor trial."""
+import argparse
+import hashlib
 from pathlib import Path
+import json
+import logging
+import os
+import threading
+import time
+import uuid
+from http import HTTPStatus
 
-import uvicorn
+from websockets.exceptions import ConnectionClosed
+from websockets.sync.server import serve
+from detector_adapters.monitor import Detector
 
-from .api import create_app
-from .service import registry
+slots = threading.BoundedSemaphore(4)
+
+
+def check(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def authorize(conn, request):
+    if request.path != "/v1/stream":
+        return conn.respond(HTTPStatus.NOT_FOUND, "Unknown path\n")
+    allowed = os.getenv("DETECTOR_WS_PEERS", "").split(",")
+    if conn.remote_address[0] not in ["127.0.0.1", "::1", *allowed]:
+        return conn.respond(HTTPStatus.FORBIDDEN, "Forbidden\n")
+
+
+def read_configuration(msg):
+    check(msg["protocol"] == 1 and msg["algorithm_id"] == "smed"
+          and msg["system_version"] == "1", "Unsupported system")
+    root = Path(os.getenv("MONITOR_PROJECT_ROOT") or Path.cwd().parent / "monitor")
+    service = Path(os.getenv("MONITOR_SERVICE_CONFIG") or root / "configs/agent_service.json").resolve()
+    settings = json.loads(service.read_text())
+    data = (service.parent / settings["deployment_config"]).read_bytes()
+    check(0 < len(data) <= 262144, "Invalid configuration size")
+    doc = json.loads(data.decode("utf-8"))
+    check(doc["schema_version"] == 1 and doc["channels"], "Invalid deployment")
+    return dict(protocol=1, algorithm_id="smed", system_version="1", format="json",
+                content=data.decode("utf-8"), sha256=hashlib.sha256(data).hexdigest())
+
+
+def prepare(detector, start):
+    check(start["type"] == "start" and start["protocol"] == 1, "Expected start v1")
+    check(start["algorithm_id"] == "smed" and "scheme" not in start, "Unsupported algorithm")
+    inputs = start["inputs"]
+    check(isinstance(inputs, list) and 1 <= len(inputs) <= 25, "Invalid inputs")
+    for item in inputs:
+        check(item["device_id"] == item["sensor"] and isinstance(item["channels"], dict)
+              and item["channels"], "Invalid device or channels")
+    check(sum(len(i["channels"]) for i in inputs) <= 25, "Too many channels")
+    ctx = dict(task_id=uuid.uuid4().hex, stream_id=start["stream_id"],
+               algorithm_id="smed", algorithm_version="1", transport="websocket")
+    ack = {}
+    if "configuration" in start or "system_version" in start:
+        cfg = start["configuration"]
+        check(start["system_version"] == "1" and cfg["format"] == "json", "Expected SMED 1 JSON")
+        data = cfg["content"].encode()
+        digest = hashlib.sha256(data).hexdigest()
+        check(len(data) <= 262144 and digest == cfg["sha256"], "Invalid configuration digest or size")
+        deployment = json.loads(data)
+        check(isinstance(deployment, dict) and 1 <= len(deployment["channels"]) <= 25,
+              "Invalid deployment")
+        for spec in deployment["channels"].values():
+            params = spec["algorithm"]["params"]
+            q, r = params["query_length"], params["reference_length"]
+            check(type(q) is int and type(r) is int and 1 <= q <= r <= 4096
+                  and q * (r-q+1) <= 65536 and len(spec.get("rules", [])) <= 16,
+                  "SMED window or rule count exceeds board limits")
+        ack = dict(system_version="1", config_id=cfg["id"], config_sha256=digest)
+        ctx.update(ack, experiment_config_version=cfg["version"])
+        detector.backend.prepare(ctx, inputs, deployment_override=deployment)
+    else:
+        detector.prepare(ctx, inputs)
+    return ack, {i["device_id"]: dict(device_id=i["device_id"], session_id=None,
+                 received_samples=0, processed_samples=0) for i in inputs}
+
+
+def session(ws):
+    stream = None
+    count = 0
+    detector = Detector()
+
+    def send(kind, **fields):
+        ws.send(json.dumps(dict(type=kind, stream_id=stream, **fields), allow_nan=False))
+
+    def results(items):
+        nonlocal count
+        for offset in range(0, len(items), 128):
+            send("results", items=items[offset:offset+128])
+        count += len(items)
+
+    def receive(timeout):
+        frame = ws.recv(timeout=timeout)
+        check(isinstance(frame, str), "Text frames required")
+        msg = json.loads(frame)
+        check(isinstance(msg, dict), "Expected JSON object")
+        return msg
+
+    try:
+        start = receive(10)
+        stream = start["stream_id"]
+        check(isinstance(stream, str) and 0 < len(stream) <= 128, "Invalid stream")
+        if start["type"] == "get_configuration":
+            send("configuration", **read_configuration(start))
+            return
+        ack, states = prepare(detector, start)
+        send("ready", protocol=1, **ack)
+        last = time.monotonic()
+        timestamps = {}
+        while True:
+            try:
+                msg = receive(1)
+            except TimeoutError:
+                check(time.monotonic() - last < 60, "Telemetry timed out")
+                results(detector.poll())
+                continue
+            last = time.monotonic()
+            check(msg["stream_id"] == stream, "Stream mismatch")
+            if msg["type"] == "finish":
+                final = msg["final_seq"]
+                check(final == {k: v["received_samples"] - 1 for k, v in states.items()}
+                      and all(type(i) is int and i >= 0 for i in final.values()), "Incomplete input")
+                results(detector.finish(final))
+                send("completed", algorithm_version="1", input_complete=True,
+                     inputs=list(states.values()), result_count=count)
+                return
+            check(msg["type"] == "telemetry" and isinstance(msg["samples"], list)
+                  and 1 <= len(msg["samples"]) <= 32, "Invalid telemetry batch")
+            rows = msg["samples"]
+            for row in rows:
+                state = states[row["device_id"]]
+                if state["session_id"] is None:
+                    state["session_id"] = row["session_id"]
+                check(row["session_id"] == state["session_id"]
+                      and row["seq"] == state["received_samples"], "Session or sequence mismatch")
+                device = row["device_id"]
+                check(device not in timestamps or row["t_s"] > timestamps[device], "Non-increasing timestamp")
+                timestamps[device] = row["t_s"]
+                state["received_samples"] += 1
+            results(detector.process(rows))
+            for row in rows:
+                states[row["device_id"]]["processed_samples"] += 1
+    except ConnectionClosed:
+        pass
+    except Exception as exc:
+        logging.exception("Rejected trial")
+        send("error", message=str(exc)[:240] if isinstance(exc, (KeyError, ValueError)) else "Invalid trial")
+    finally:
+        detector.close()
+
+
+def handle(ws):
+    if not slots.acquire(blocking=False):
+        ws.close(1013, "Busy")
+        return
+    try:
+        session(ws)
+    finally:
+        slots.release()
 
 
 def main():
-    parser = ArgumentParser(description="服务器异常检测接入服务（HTTP 控制、UDP 样本、算法结果转发）")
-    parser.add_argument("--host", default="127.0.0.1", help="HTTP 监听地址")
-    parser.add_argument("--port", type=int, default=8100)
-    parser.add_argument("--udp-host", default="0.0.0.0", help="任务 UDP 监听地址（IPv4）")
-    parser.add_argument("--advertise-host", default="127.0.0.1", help="返回给发送端的服务器内网 IP")
-    parser.add_argument("--data-dir", type=Path, default=Path("outputs/agent_runs"))
-    parser.add_argument("--algorithms", type=Path, help="算法入口与运行环境注册表；参数由算法自行加载")
-    parser.add_argument("--max-tasks", type=int, default=4)
-    parser.add_argument("--buffer-samples", type=int, default=4096)
-    parser.add_argument("--reorder-ms", type=float, default=100)
-    parser.add_argument("--prepare-timeout", type=float, default=60)
-    parser.add_argument("--process-timeout", type=float, default=10)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8101)
     args = parser.parse_args()
-    if not 1 <= args.port <= 65535 or not 1 <= args.max_tasks <= 64 or not 64 <= args.buffer_samples <= 1_000_000:
-        parser.error("端口须为 1–65535，max-tasks 为 1–64，buffer-samples 为 64–1000000")
-    if not 0 <= args.reorder_ms <= 30000 or not 0 < args.prepare_timeout <= 3600 or not 0 < args.process_timeout <= 3600:
-        parser.error("reorder-ms 须为 0–30000，超时须为 0–3600 秒且大于 0")
-    if args.advertise_host in {"0.0.0.0", "::"}:
-        parser.error("advertise-host 必须填写发送端可达的具体 IP 或主机名")
-    app = create_app(args.data_dir, algorithms=registry(args.algorithms),
-                     token=os.environ.get("DETECTOR_AGENT_TOKEN"), callback_token=os.environ.get("DETECTOR_CALLBACK_TOKEN"),
-                     udp_host=args.udp_host, advertise_host=args.advertise_host,
-                     max_tasks=args.max_tasks, buffer_samples=args.buffer_samples,
-                     reorder_seconds=args.reorder_ms / 1000, prepare_timeout=args.prepare_timeout,
-                     process_timeout=args.process_timeout)
-    # UDP task ownership and the SQLite store require exactly one HTTP worker per instance.
-    uvicorn.run(app, host=args.host, port=args.port, workers=1, timeout_graceful_shutdown=5)
+    with serve(handle, args.host, args.port, process_request=authorize, origins=[None],
+               compression=None, open_timeout=5, close_timeout=3, max_queue=8) as server:
+        server.serve_forever()
 
 
 if __name__ == "__main__":

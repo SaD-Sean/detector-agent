@@ -1,0 +1,47 @@
+--- a/src/monitor/agent_api.py
++++ b/src/monitor/agent_api.py
+@@ -35,7 +35,7 @@
+         self.finished = False
+         self.run_path = None
+
+-    def prepare(self, context, inputs):
++    def prepare(self, context, inputs, *, deployment_override=None):
+         if self.outputs is not None:
+             raise ValueError("monitor session is already prepared")
+         task_id = context.get("task_id", "")
+@@ -47,7 +47,9 @@
+         if settings.get("schema_version") != 1:
+             raise ValueError("monitor service schema_version must be 1")
+         config_path = (path.parent / settings["deployment_config"]).resolve()
+-        deployment = load_config(config_path)
++        deployment = load_config(config_path) if deployment_override is None else deepcopy(deployment_override)
++        if deployment_override is not None:
++            config_path = "websocket:experiment"
+         self.inputs = {item["device_id"]: deepcopy(item) for item in inputs}
+         if not self.inputs or len(self.inputs) != len(inputs):
+             raise ValueError("monitor requires distinct declared input devices")
+@@ -88,7 +90,7 @@
+         self.outputs.on_record = self._record
+         self.policy = OutputPolicy(self.outputs, self.runtime.channels, output_settings, mode=self.mode,
+                                    record_raw=self.record_raw, raw_duration=self.raw_duration_seconds)
+-        self.adapter = BoardAdapter(self.runtime, self.policy.emit, self.measure.observe)
++        self.adapter = BoardAdapter(self.runtime, self._emit, self.measure.observe)
+         self.next_metrics = time.monotonic() + self.metrics_interval_seconds
+         self.run_path = directory / "run.json"
+         self.record = {**self.context, "status": "prepared", "execution_id": self.outputs.execution_id,
+@@ -104,6 +106,15 @@
+                                         allow_nan=False, indent=2) + "\n", encoding="utf-8")
+         temporary.replace(self.run_path)
+
++    def _emit(self, name, payload):
++        missing = name == "quality" and payload.get("kind") == "missing_value"
++        if (name == "detections" or missing) and self.context.get("transport") == "websocket":
++            source = payload["source"]
++            self.pending.append(dict(type="score", channel=payload["channel"],
++                                     session_id=source["session_id"], seq=source["seq"],
++                                     timestamp=source["t_s"], ready=payload.get("ready", False), value=payload.get("score")))
++        self.policy.emit(name, payload)
++
+     def _record(self, name, payload):
+         if name in {"alerts", "metrics"}:
+             result = {"type": "alert" if name == "alerts" else "metrics", **payload}
