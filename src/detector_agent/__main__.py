@@ -13,6 +13,7 @@ from http import HTTPStatus
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.server import serve
 from detector_adapters.monitor import Detector
+from detector_agent.offline import service as offline
 
 slots = threading.BoundedSemaphore(4)
 
@@ -23,7 +24,7 @@ def check(condition, message):
 
 
 def authorize(conn, request):
-    if request.path != "/v1/stream":
+    if request.path not in ("/v1/stream", "/v1/offline"):
         return conn.respond(HTTPStatus.NOT_FOUND, "Unknown path\n")
     allowed = os.getenv("DETECTOR_WS_PEERS", "").split(",")
     if conn.remote_address[0] not in ["127.0.0.1", "::1", *allowed]:
@@ -109,42 +110,43 @@ def session(ws):
             send("configuration", **read_configuration(start))
             return
         ack, states = prepare(detector, start)
-        send("ready", protocol=1, **ack)
-        last = time.monotonic()
-        timestamps = {}
-        while True:
-            try:
-                msg = receive(1)
-            except TimeoutError:
-                check(time.monotonic() - last < 60, "Telemetry timed out")
-                results(detector.poll())
-                continue
+        with offline.gate.live():
+            send("ready", protocol=1, **ack)
             last = time.monotonic()
-            check(msg["stream_id"] == stream, "Stream mismatch")
-            if msg["type"] == "finish":
-                final = msg["final_seq"]
-                check(final == {k: v["received_samples"] - 1 for k, v in states.items()}
-                      and all(type(i) is int and i >= 0 for i in final.values()), "Incomplete input")
-                results(detector.finish(final))
-                send("completed", algorithm_version="1", input_complete=True,
-                     inputs=list(states.values()), result_count=count)
-                return
-            check(msg["type"] == "telemetry" and isinstance(msg["samples"], list)
-                  and 1 <= len(msg["samples"]) <= 32, "Invalid telemetry batch")
-            rows = msg["samples"]
-            for row in rows:
-                state = states[row["device_id"]]
-                if state["session_id"] is None:
-                    state["session_id"] = row["session_id"]
-                check(row["session_id"] == state["session_id"]
-                      and row["seq"] == state["received_samples"], "Session or sequence mismatch")
-                device = row["device_id"]
-                check(device not in timestamps or row["t_s"] > timestamps[device], "Non-increasing timestamp")
-                timestamps[device] = row["t_s"]
-                state["received_samples"] += 1
-            results(detector.process(rows))
-            for row in rows:
-                states[row["device_id"]]["processed_samples"] += 1
+            timestamps = {}
+            while True:
+                try:
+                    msg = receive(1)
+                except TimeoutError:
+                    check(time.monotonic() - last < 60, "Telemetry timed out")
+                    results(detector.poll())
+                    continue
+                last = time.monotonic()
+                check(msg["stream_id"] == stream, "Stream mismatch")
+                if msg["type"] == "finish":
+                    final = msg["final_seq"]
+                    check(final == {k: v["received_samples"] - 1 for k, v in states.items()}
+                          and all(type(i) is int and i >= 0 for i in final.values()), "Incomplete input")
+                    results(detector.finish(final))
+                    send("completed", algorithm_version="1", input_complete=True,
+                         inputs=list(states.values()), result_count=count)
+                    return
+                check(msg["type"] == "telemetry" and isinstance(msg["samples"], list)
+                      and 1 <= len(msg["samples"]) <= 32, "Invalid telemetry batch")
+                rows = msg["samples"]
+                for row in rows:
+                    state = states[row["device_id"]]
+                    if state["session_id"] is None:
+                        state["session_id"] = row["session_id"]
+                    check(row["session_id"] == state["session_id"]
+                          and row["seq"] == state["received_samples"], "Session or sequence mismatch")
+                    device = row["device_id"]
+                    check(device not in timestamps or row["t_s"] > timestamps[device], "Non-increasing timestamp")
+                    timestamps[device] = row["t_s"]
+                    state["received_samples"] += 1
+                results(detector.process(rows))
+                for row in rows:
+                    states[row["device_id"]]["processed_samples"] += 1
     except ConnectionClosed:
         pass
     except Exception as exc:
@@ -155,6 +157,9 @@ def session(ws):
 
 
 def handle(ws):
+    if ws.request.path == "/v1/offline":
+        offline.session(ws)
+        return
     if not slots.acquire(blocking=False):
         ws.close(1013, "Busy")
         return

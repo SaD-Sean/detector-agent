@@ -1,5 +1,5 @@
 include README.md requirements.lock .gitignore .env.example
-recursive-include docs *.patch
+recursive-include docs *.patch *.md
 recursive-include scripts *.py
 recursive-include tests *.py
 prune .venv
